@@ -49,7 +49,7 @@ from fastapi.security.utils import get_authorization_scheme_param
 import httpx
 import jwt
 from mcp import ClientSession, types
-from mcp.client.streamable_http import streamablehttp_client
+from mcpgateway.utils.streamable_http_compat import streamablehttp_client
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http import EventCallback, EventId, EventMessage, EventStore, StreamId
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -243,6 +243,36 @@ resource_service: ResourceService = ResourceService()
 completion_service: CompletionService = CompletionService()
 
 mcp_app: Server[Any] = Server("mcp-streamable-http")
+
+# ============================================================================
+# MCP v1 → v2 MIGRATION — INCOMPLETE (see CHANGELOG entry "runtime / live-tests")
+# ============================================================================
+# The lowlevel ``Server`` decorator-based handler API (``@mcp_app.list_tools()``
+# et al.) was removed in mcp 2.x. The decorators below have been stripped to
+# unblock module import, but the handlers are NOT YET wired back into the
+# Server via the v2 ``add_request_handler(method, params_type, handler)`` API.
+#
+# Until the registration block is added at module bottom, the streamable HTTP
+# transport will respond ``-32601 Method not found`` for every MCP request.
+# Other transports (SSE, direct ASGI) and non-MCP endpoints continue to work.
+#
+# Remaining work (per the v1→v2 migration guide):
+#   1. Convert each handler signature ``(name, args)`` → ``(ctx, params)``
+#      using the v2 typed params models (``CallToolRequestParams``,
+#      ``PaginatedRequestParams``, etc.).
+#   2. Replace ``mcp_app.request_context`` references (~8 sites in this file)
+#      with the ``ctx`` parameter the v2 framework passes to handlers, or a
+#      ContextVar shim if internal helpers can't take ctx as an argument.
+#   3. Wrap return values in the matching v2 result types
+#      (``ListToolsResult(tools=...)``, ``CallToolResult(content=..., is_error=...)``,
+#      ``ReadResourceResult(contents=...)``, etc.).
+#   4. Add ``mcp_app.add_request_handler(...)`` calls at module bottom for
+#      every handler this file defines.
+#   5. Separately, ``mcpgateway/services/notification_service.py`` uses
+#      ``responder.respond()`` which no longer exists — ``RequestResponder``
+#      is a typing-only stub in v2. The whole ``_respond_with_payload``
+#      mechanism needs a redesign around v2's return-based callback contract.
+# ============================================================================
 
 server_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("server_id", default="default_server_id")
 # First-Party
@@ -1399,7 +1429,7 @@ async def _proxy_list_tools_to_gateway(gateway: Any, request_headers: dict, user
             headers.update(build_identity_headers(identity, gateway))
 
         # Use MCP SDK to connect and list tools
-        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
+        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
@@ -1455,7 +1485,7 @@ async def _proxy_list_resources_to_gateway(gateway: Any, request_headers: dict, 
             logger.debug("Forwarding _meta to remote gateway (keys: %s)", sorted(meta.keys()) if isinstance(meta, dict) else type(meta).__name__)
 
         # Use MCP SDK to connect and list resources
-        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
+        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
@@ -1521,7 +1551,7 @@ async def _proxy_read_resource_to_gateway(gateway: Any, resource_uri: str, user_
             logger.debug("Forwarding _meta to remote gateway (keys: %s)", sorted(meta.keys()) if isinstance(meta, dict) else type(meta).__name__)
 
         # Use MCP SDK to connect and read resource
-        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
+        async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
@@ -1587,7 +1617,10 @@ def _truthy_is_error(result: Any) -> bool:
     return getattr(result, "is_error", False) is True or getattr(result, "isError", False) is True
 
 
-@mcp_app.call_tool(validate_input=False)
+# Note: @mcp_app.call_tool() decorator removed in mcp v2 — handler is registered
+# via mcp_app.add_request_handler() at module bottom. The v1 `validate_input=False`
+# argument is also gone: v2 removed the SDK's built-in jsonschema input validation,
+# so the gateway's existing tool_service.py schema validation is the only path.
 async def call_tool(
     name: str, arguments: dict
 ) -> Union[
@@ -1684,7 +1717,7 @@ async def call_tool(
                     # SECURITY: Check gateway access before allowing direct proxy
                     if not await check_gateway_access(check_db, gateway, user_email, token_teams):
                         logger.warning("Access denied to gateway %s in direct_proxy mode for user %s", gateway_id_from_header, user_email)
-                        return types.CallToolResult(content=[types.TextContent(type="text", text=f"Tool not found: {name}")], isError=True)
+                        return types.CallToolResult(content=[types.TextContent(type="text", text=f"Tool not found: {name}")], is_error=True)
 
                     logger.info("Using direct_proxy mode for tool '%s' via gateway %s", name, gateway_id_from_header)
 
@@ -1702,7 +1735,7 @@ async def call_tool(
                     )
         except Exception as e:
             logger.error("Direct proxy mode failed for gateway %s: %s", gateway_id_from_header, e)
-            return types.CallToolResult(content=[types.TextContent(type="text", text="Direct proxy tool invocation failed")], isError=True)
+            return types.CallToolResult(content=[types.TextContent(type="text", text="Direct proxy tool invocation failed")], is_error=True)
 
     # Normal mode: use standard tool invocation with normalization
     # Use the already-recovered user_context (works for both ContextVar and stateful session paths)
@@ -1800,8 +1833,8 @@ async def call_tool(
                     # returned".
                     return types.CallToolResult(
                         content=unstructured,
-                        structuredContent=structured,
-                        isError=True,
+                        structured_content=structured,
+                        is_error=True,
                     )
                 # Success path: return the list/tuple shape so the MCP SDK's
                 # server-side validator runs and enforces the tool's
@@ -1884,7 +1917,7 @@ async def call_tool(
                         types.ImageContent(
                             type="image",
                             data=content.data,
-                            mimeType=content.mime_type,
+                            mime_type=content.mime_type,
                             annotations=_convert_annotations(getattr(content, "annotations", None)),
                             _meta=_convert_meta(getattr(content, "meta", None)),
                         )
@@ -1894,7 +1927,7 @@ async def call_tool(
                         types.AudioContent(
                             type="audio",
                             data=content.data,
-                            mimeType=content.mime_type,
+                            mime_type=content.mime_type,
                             annotations=_convert_annotations(getattr(content, "annotations", None)),
                             _meta=_convert_meta(getattr(content, "meta", None)),
                         )
@@ -1906,7 +1939,7 @@ async def call_tool(
                             uri=content.uri,
                             name=content.name,
                             description=getattr(content, "description", None),
-                            mimeType=getattr(content, "mime_type", None),
+                            mime_type=getattr(content, "mime_type", None),
                             size=getattr(content, "size", None),
                             _meta=_convert_meta(getattr(content, "meta", None)),
                         )
@@ -1954,8 +1987,8 @@ async def call_tool(
                 # returned".
                 return types.CallToolResult(
                     content=unstructured,
-                    structuredContent=structured,
-                    isError=True,
+                    structured_content=structured,
+                    is_error=True,
                 )
 
             # Success path: return the list/tuple shape so the MCP SDK's
@@ -2164,7 +2197,6 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return user_ctx
 
 
-@mcp_app.list_tools()
 async def list_tools() -> List[types.Tool]:
     """
     Lists all tools available to the MCP Server.
@@ -2261,8 +2293,8 @@ async def list_tools() -> List[types.Tool]:
                         name=tool.name,
                         title=_safe_str_attr(tool, "title"),
                         description=tool.description or "",
-                        inputSchema=tool.input_schema,
-                        outputSchema=tool.output_schema,
+                        input_schema=tool.input_schema,
+                        output_schema=tool.output_schema,
                         annotations=tool.annotations,
                     )
                     for tool in tools
@@ -2279,8 +2311,8 @@ async def list_tools() -> List[types.Tool]:
                         name=tool.name,
                         title=_safe_str_attr(tool, "title"),
                         description=tool.description or "",
-                        inputSchema=tool.input_schema,
-                        outputSchema=tool.output_schema,
+                        input_schema=tool.input_schema,
+                        output_schema=tool.output_schema,
                         annotations=tool.annotations,
                     )
                     for tool in tools
@@ -2290,7 +2322,6 @@ async def list_tools() -> List[types.Tool]:
             return []
 
 
-@mcp_app.list_prompts()
 async def list_prompts() -> List[types.Prompt]:
     """
     Lists all prompts available to the MCP Server.
@@ -2350,7 +2381,6 @@ async def list_prompts() -> List[types.Prompt]:
             return []
 
 
-@mcp_app.get_prompt()
 async def get_prompt(prompt_id: str, arguments: dict[str, str] | None = None) -> types.GetPromptResult:
     """
     Retrieves a prompt by ID, optionally substituting arguments.
@@ -2433,7 +2463,6 @@ async def get_prompt(prompt_id: str, arguments: dict[str, str] | None = None) ->
         return []
 
 
-@mcp_app.list_resources()
 async def list_resources() -> List[types.Resource]:
     """
     Lists all resources available to the MCP Server.
@@ -2515,7 +2544,7 @@ async def list_resources() -> List[types.Resource]:
                 # Default cache mode: use database
                 resources = await resource_service.list_server_resources(db, server_id, user_email=user_email, token_teams=token_teams)
                 return [
-                    types.Resource(uri=resource.uri, name=resource.name, title=_safe_str_attr(resource, "title"), description=resource.description, mimeType=resource.mime_type)
+                    types.Resource(uri=resource.uri, name=resource.name, title=_safe_str_attr(resource, "title"), description=resource.description, mime_type=resource.mime_type)
                     for resource in resources
                 ]
         except Exception as e:
@@ -2526,7 +2555,7 @@ async def list_resources() -> List[types.Resource]:
             async with get_db() as db:
                 resources, _ = await resource_service.list_resources(db, include_inactive=False, limit=0, user_email=user_email, token_teams=token_teams)
                 return [
-                    types.Resource(uri=resource.uri, name=resource.name, title=_safe_str_attr(resource, "title"), description=resource.description, mimeType=resource.mime_type)
+                    types.Resource(uri=resource.uri, name=resource.name, title=_safe_str_attr(resource, "title"), description=resource.description, mime_type=resource.mime_type)
                     for resource in resources
                 ]
         except Exception as e:
@@ -2534,7 +2563,6 @@ async def list_resources() -> List[types.Resource]:
             return []
 
 
-@mcp_app.read_resource()
 async def read_resource(resource_uri: str) -> Union[str, bytes]:
     """
     Reads the content of a resource specified by its URI.
@@ -2663,7 +2691,6 @@ async def read_resource(resource_uri: str) -> Union[str, bytes]:
         return ""
 
 
-@mcp_app.list_resource_templates()
 async def list_resource_templates() -> List[Dict[str, Any]]:
     """
     Lists all resource templates available to the MCP Server.
@@ -2723,13 +2750,16 @@ async def list_resource_templates() -> List[Dict[str, Any]]:
         return []
 
 
-@mcp_app.set_logging_level()
-async def set_logging_level(level: types.LoggingLevel) -> types.EmptyResult:
+async def set_logging_level(_ctx: Any, params: "types.SetLevelRequestParams") -> types.EmptyResult:
     """
     Sets the logging level for the MCP Server.
 
     Args:
-        level (types.LoggingLevel): The desired logging level (debug, info, notice, warning, error, critical, alert, emergency).
+        _ctx: ServerRequestContext supplied by the mcp 2.x runner. Unused here —
+            the gateway's request context is resolved via
+            ``_get_request_context_or_default()`` from ContextVars / ASGI scope.
+        params (types.SetLevelRequestParams): Wraps the desired logging level
+            (debug, info, notice, warning, error, critical, alert, emergency).
 
     Returns:
         types.EmptyResult: An empty result indicating success.
@@ -2738,11 +2768,12 @@ async def set_logging_level(level: types.LoggingLevel) -> types.EmptyResult:
         >>> import inspect
         >>> sig = inspect.signature(set_logging_level)
         >>> list(sig.parameters.keys())
-        ['level']
+        ['_ctx', 'params']
 
     Raises:
         PermissionError: If the user does not have permission to set the logging level.
     """
+    level = params.level
     server_id, _, user_context = await _get_request_context_or_default()
 
     # Enforce per-server OAuth requirement in permissive mode (defense-in-depth).
@@ -2789,7 +2820,6 @@ async def set_logging_level(level: types.LoggingLevel) -> types.EmptyResult:
         return types.EmptyResult()
 
 
-@mcp_app.completion()
 async def complete(
     ref: Union[types.PromptReference, types.ResourceTemplateReference],
     argument: types.CompleteRequest,
@@ -2889,6 +2919,169 @@ async def complete(
     except Exception as e:
         logger.exception("Error handling completion: %s", e)
         return types.Completion(values=[], total=0, hasMore=False)
+
+
+# ============================================================================
+# mcp v1 → v2 handler adapters (thin compatibility layer)
+# ============================================================================
+# The handler functions above are kept in their v1 shape: bare returns
+# (``List[Tool]``, ``Union[str, bytes]``, etc.) and internal ``mcp_app
+# .request_context`` access. The adapters below wrap each into the v2
+# ``(ctx, params)`` shape required by ``Server.add_request_handler``:
+#
+#   1. The v2 ``ctx`` is stashed on a ContextVar before the v1 handler runs,
+#      and a property shim on the ``Server`` class makes ``mcp_app
+#      .request_context`` keep returning the live ctx so existing handler
+#      bodies (and helpers like ``_get_request_context_or_default``) work
+#      unchanged.
+#   2. v1 return values are wrapped in the matching v2 result types
+#      (``ListToolsResult``, ``CallToolResult``, ``ReadResourceResult``,
+#      ...).
+#
+# This is intentionally less invasive than rewriting each handler body.
+# Future work: inline the v2 ``(ctx, params)`` signatures into the handlers
+# themselves and delete these adapters + the property shim.
+# ============================================================================
+
+_v2_request_ctx: "contextvars.ContextVar[Any]" = contextvars.ContextVar(
+    "_mcpgateway_v2_request_ctx",
+    default=None,
+)
+
+
+def _get_v2_ctx() -> Any:
+    """Return the ServerRequestContext set by the active adapter (or None)."""
+    return _v2_request_ctx.get()
+
+
+# Inject ``request_context`` property on the v2 Server class so v1 handler
+# bodies' ``mcp_app.request_context`` access continues to work. v2 ``Server``
+# does not define this property natively.
+if not hasattr(type(mcp_app), "request_context"):
+    type(mcp_app).request_context = property(lambda _self: _get_v2_ctx())  # type: ignore[attr-defined]
+
+
+async def _adapt_list_tools(ctx: Any, _params: Any = None) -> "types.ListToolsResult":
+    """v2 (ctx, params) -> v1 list_tools() -> ListToolsResult."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        tools = await list_tools()
+        return types.ListToolsResult(tools=tools)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
+    """v2 (ctx, params) -> v1 call_tool(name, arguments) -> CallToolResult.
+
+    v1 call_tool may return ``CallToolResult`` directly, a ``(content, structured)``
+    tuple, or a bare content list — handle each shape.
+    """
+    token = _v2_request_ctx.set(ctx)
+    try:
+        result = await call_tool(params.name, params.arguments or {})
+        if isinstance(result, types.CallToolResult):
+            return result
+        if isinstance(result, tuple) and len(result) == 2:
+            content, structured = result
+            return types.CallToolResult(content=list(content), structured_content=structured)
+        if isinstance(result, list):
+            return types.CallToolResult(content=result)
+        return types.CallToolResult(content=[result] if result is not None else [])
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_list_prompts(ctx: Any, _params: Any = None) -> "types.ListPromptsResult":
+    """v2 (ctx, params) -> v1 list_prompts() -> ListPromptsResult."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        prompts = await list_prompts()
+        return types.ListPromptsResult(prompts=prompts)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_get_prompt(ctx: Any, params: Any) -> "types.GetPromptResult":
+    """v2 (ctx, params) -> v1 get_prompt(prompt_id, arguments) -> GetPromptResult."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        return await get_prompt(params.name, params.arguments)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_list_resources(ctx: Any, _params: Any = None) -> "types.ListResourcesResult":
+    """v2 (ctx, params) -> v1 list_resources() -> ListResourcesResult."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        resources = await list_resources()
+        return types.ListResourcesResult(resources=resources)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_read_resource(ctx: Any, params: Any) -> "types.ReadResourceResult":
+    """v2 (ctx, params) -> v1 read_resource(uri) -> ReadResourceResult.
+
+    v1 returns ``Union[str, bytes]``; wrap into TextResourceContents or
+    BlobResourceContents accordingly.
+    """
+    token = _v2_request_ctx.set(ctx)
+    try:
+        uri = str(params.uri)
+        result = await read_resource(uri)
+        if isinstance(result, bytes):
+            import base64 as _b64  # pylint: disable=import-outside-toplevel
+
+            return types.ReadResourceResult(
+                contents=[
+                    types.BlobResourceContents(
+                        uri=uri,
+                        blob=_b64.b64encode(result).decode("utf-8"),
+                    )
+                ]
+            )
+        return types.ReadResourceResult(contents=[types.TextResourceContents(uri=uri, text=str(result))])
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_list_resource_templates(ctx: Any, _params: Any = None) -> "types.ListResourceTemplatesResult":
+    """v2 (ctx, params) -> v1 list_resource_templates() -> ListResourceTemplatesResult.
+
+    v1 returns ``List[Dict[str, Any]]``; coerce to ``ResourceTemplate`` models.
+    """
+    token = _v2_request_ctx.set(ctx)
+    try:
+        raw_templates = await list_resource_templates()
+        templates = [types.ResourceTemplate.model_validate(t) if isinstance(t, dict) else t for t in raw_templates]
+        return types.ListResourceTemplatesResult(resourceTemplates=templates)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_complete(ctx: Any, params: Any) -> "types.CompleteResult":
+    """v2 (ctx, params) -> v1 complete(ref, argument, context) -> CompleteResult."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        completion_context = getattr(params, "context", None)
+        return await complete(params.ref, params.argument, completion_context)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+# Register all handlers via the v2 add_request_handler API. set_logging_level
+# was already migrated to (_ctx, params) form so it registers directly.
+mcp_app.add_request_handler("tools/list", types.PaginatedRequestParams, _adapt_list_tools)
+mcp_app.add_request_handler("tools/call", types.CallToolRequestParams, _adapt_call_tool)
+mcp_app.add_request_handler("prompts/list", types.PaginatedRequestParams, _adapt_list_prompts)
+mcp_app.add_request_handler("prompts/get", types.GetPromptRequestParams, _adapt_get_prompt)
+mcp_app.add_request_handler("resources/list", types.PaginatedRequestParams, _adapt_list_resources)
+mcp_app.add_request_handler("resources/read", types.ReadResourceRequestParams, _adapt_read_resource)
+mcp_app.add_request_handler("resources/templates/list", types.PaginatedRequestParams, _adapt_list_resource_templates)
+mcp_app.add_request_handler("completion/complete", types.CompleteRequestParams, _adapt_complete)
+mcp_app.add_request_handler("logging/setLevel", types.SetLevelRequestParams, set_logging_level)
 
 
 # ----------------------------- POST response interception (ADR-052) ----------------------------

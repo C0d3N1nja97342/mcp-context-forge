@@ -249,3 +249,20 @@ jobs:
           IMAGE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
           echo "Inspecting ${IMAGE}:${TAG}"
           docker buildx imagetools inspect "${IMAGE}:${TAG}"
+
+      # ----------------------------------------------------------------
+      # Step 7  Smoke test: verify the released image actually boots and
+      # the gateway imports cleanly. Catches missing-extras regressions
+      # (notably the `runtime` extra — without it, `import mcpgateway`
+      # fails with `ModuleNotFoundError: No module named 'mcp'`).
+      # ----------------------------------------------------------------
+      - name: 🧪  Smoke test — mcpgateway imports
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          IMAGE="ghcr.io/$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "Smoke testing ${IMAGE}:${TAG} (linux/amd64)"
+          docker pull --platform linux/amd64 "${IMAGE}:${TAG}"
+          docker run --rm --platform linux/amd64 "${IMAGE}:${TAG}" \
+            python -c "import mcpgateway, mcp; print(f'OK: mcpgateway loaded, mcp {mcp.__version__}')"

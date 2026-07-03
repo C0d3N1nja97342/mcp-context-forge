@@ -797,21 +797,38 @@ class NotificationService:
                     message="Malformed error from downstream",
                     data=None,
                 )
-            await responder.respond(error)
+            # mcp v2: ``RequestResponder`` is a typing-only stub with no
+            # methods. The whole hold-then-respond multiplexer this method
+            # implements has no v2 equivalent (v2 callbacks are return-based,
+            # not imperative). Guard each ``.respond()`` call so the code is
+            # safe in either version; v2 just drops the downstream payload
+            # with a warning instead of crashing. A proper redesign is tracked
+            # against ``mcpgateway/services/notification_service.py`` in the
+            # mcp v1→v2 migration log (see streamablehttp_transport.py:246).
+            if hasattr(responder, "respond"):
+                await responder.respond(error)
+            else:
+                logger.warning("RequestResponder.respond() unavailable (mcp v2); error dropped: %s", error)
             return
         try:
             result = mcp_types.ClientResult.model_validate(payload.get("result") or {})
         except ValidationError as exc:
             logger.warning("Could not validate downstream result, sending error: %s", exc)
-            await responder.respond(
-                mcp_types.ErrorData(
-                    code=mcp_types.INTERNAL_ERROR,
-                    message=f"Downstream returned an unrecognized result: {exc}",
-                    data=None,
+            if hasattr(responder, "respond"):
+                await responder.respond(
+                    mcp_types.ErrorData(
+                        code=mcp_types.INTERNAL_ERROR,
+                        message=f"Downstream returned an unrecognized result: {exc}",
+                        data=None,
+                    )
                 )
-            )
+            else:
+                logger.warning("RequestResponder.respond() unavailable (mcp v2); validation error dropped")
             return
-        await responder.respond(result)
+        if hasattr(responder, "respond"):
+            await responder.respond(result)
+        else:
+            logger.warning("RequestResponder.respond() unavailable (mcp v2); downstream result dropped")
 
     def has_pending_request(self, downstream_session_id: str) -> bool:
         """Return True if any server-initiated request is awaiting a response.

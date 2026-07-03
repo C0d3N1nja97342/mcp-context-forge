@@ -8,6 +8,112 @@
 
 - Rust MCP runtime sidecar, Rust A2A runtime sidecar, and ValidationMiddleware are deprecated as of 2026-06-11 and will sunset on 2026-07-07. Use the Python MCP transport path, the Python A2A invocation path, and endpoint-level Pydantic or protocol-specific validation instead. See [Deprecations](docs/docs/deprecations.md).
 
+### Changed
+
+#### **🔄 mcp SDK v1 → v2 Migration (`mcp==2.0.0a2`)**
+
+mcpgateway now runs against the mcp 2.0.0a2 SDK. The migration touches 10
+modules and adds two compatibility layers so the gateway boots and serves
+MCP requests under v2 without rewriting every handler body.
+
+**What changed in mcpgateway:**
+
+- `mcpgateway/utils/streamable_http_compat.py` (new) wraps v2's
+  `streamable_http_client(url, http_client=...)` and preserves the v1
+  keyword surface. The 6 call sites across `services/{gateway,prompt,resource,
+  tool,upstream_session_registry}_service.py` and
+  `transports/streamablehttp_transport.py` now import from the compat module
+  and use 2-tuple destructuring (`(read_stream, write_stream)`) instead of v1's
+  3-tuple (the `get_session_id` callback was removed in v2).
+- `McpError` → `MCPError` rename: import + 1 `except` clause in
+  `services/upstream_session_registry.py`.
+- `.mimeType` → `.mime_type` attribute access in
+  `services/resource_service.py` (with a `getattr(...)` fallback that works
+  under both v1 and v2 during the transition window).
+- `services/notification_service.py`: `responder.respond(...)` calls (3 sites)
+  guarded with `hasattr(responder, "respond")`. `RequestResponder.respond()`
+  was removed in v2 — the guard logs a warning and drops the downstream
+  payload instead of crashing. A full redesign around v2's return-based
+  callback contract is tracked as follow-up.
+- camelCase constructor kwargs on `mcp.types` models converted to snake_case
+  (`isError=` → `is_error=`, `structuredContent=` → `structured_content=`,
+  `inputSchema=` → `input_schema=`, `outputSchema=` → `output_schema=`,
+  `mimeType=` → `mime_type=`, `protocolVersion=` → `protocol_version=`,
+  `serverInfo=` → `server_info=`). These still work via Pydantic aliases — the
+  rename is cosmetic but matches v2 idiom.
+- `transports/streamablehttp_transport.py`: 9 `@mcp_app.X()` decorator lines
+  removed (lowlevel `Server` decorator API was deleted in v2). All 9 handlers
+  are now registered via the v2 `add_request_handler(method, params_type,
+  handler)` API at module bottom. Thin async adapters bridge each handler's
+  v1 signature (`(name, args)` etc.) to v2's `(ctx, params)` shape, wrap the
+  return value in the matching v2 result type (`ListToolsResult`,
+  `CallToolResult`, `ReadResourceResult`, ...), and stash the v2 ctx on a
+  ContextVar so the existing v1 handler bodies' `mcp_app.request_context`
+  access keeps working (via a property shim on `Server`).
+
+**cpex backwards-compat shim** (temporary):
+
+The bundled `cpex.framework` plugin runtime still imports v1 names from
+`mcp` at module load (`McpError`, `streamablehttp_client`, `FastMCP`). To
+unblock gateway boot while waiting for a cpex release pinned to `mcp>=2,<3`,
+`mcpgateway/__init__.py` now re-exposes those v1 names at their old
+locations (module-mutation, runs once at package import before any cpex
+import fires transitively from `mcpgateway.main`). The shim is no-op on v1
+SDKs and should be **removed once cpex publishes a v2-compatible release**.
+
+**Verified:**
+
+- All 10 migration-touched modules + `mcpgateway.main` import clean under
+  real `mcp==2.0.0a2` (isolated probe env).
+- All 9 MCP handler methods (`tools/list`, `tools/call`, `prompts/list`,
+  `prompts/get`, `resources/list`, `resources/read`,
+  `resources/templates/list`, `completion/complete`, `logging/setLevel`)
+  are registered with the v2 `Server` instance.
+
+**Known follow-ups** (do not block import / boot):
+
+- `services/notification_service.py`'s `_respond_with_payload` mechanism is
+  in degraded mode under v2 (drops downstream payloads with a warning).
+  Server-initiated sampling/elicitation/roots flows that depend on it need a
+  v2 redesign around return-based callbacks.
+- The cpex shim is temporary; remove when cpex catches up.
+
+#### **📦 Dependency Layout — `runtime` / `live-tests` Partition (Breaking install)**
+
+The `mcp` SDK dependency is now exposed as two mutually-exclusive extras
+to let the gateway run on `mcp==2.0.0a2` while the FastMCP-based protocol
+compliance harness keeps resolving against `mcp<2.0`. uv `conflicts`
+enforces the partition at lock time. **Install commands must pick exactly
+one extra**:
+
+- **Gateway runtime / unit + integration tests** → `[runtime]`
+- **`tests/live_gateway/` protocol-compliance harness** → `[live-tests]`
+
+| Before | After |
+|---|---|
+| `pip install mcp-contextforge-gateway` | `pip install 'mcp-contextforge-gateway[runtime]'` |
+| `pip install -e '.[dev]'` | `pip install -e '.[dev-all,runtime]'` |
+| `uv run pytest ...` | `uv run --extra runtime pytest ...` (or `--extra live-tests` for `tests/live_gateway/`) |
+| `Containerfile` extras list | All Containerfiles updated to include `runtime` |
+
+The `all` and `dev-all` meta-extras deliberately do **not** include
+`runtime` or `live-tests` (doing so triggers a transitive uv-lock conflict
+across all extras). Consumers always select one of the two SDK extras
+explicitly. See the `[tool.uv]` conflicts block in `pyproject.toml` for
+the design rationale.
+
+Also moved as part of this change:
+
+- `tests/live_gateway/sso/test_entra_id_integration.py` →
+  `tests/integration/test_entra_id_integration.py`. The file is an
+  in-process FastAPI test (`httpx.ASGITransport`) and was misfiled under
+  `tests/live_gateway/`. The relocation removes the only `mcpgateway.*`
+  import from `tests/live_gateway/`, unblocking the `live-tests`
+  resolution path.
+- `Makefile`'s `test-e2e-sso` target is now Keycloak-only; the Entra
+  integration test runs (skipping cleanly when AZURE_* env vars are
+  absent) under the default `make test` flow.
+
 ## [1.0.4] - 2026-06-22 - Rust Server Migration, Security Fixes, and Build Hardening
 
 ### Overview

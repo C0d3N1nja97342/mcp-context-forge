@@ -61,7 +61,7 @@ from filelock import FileLock, Timeout
 import httpx
 from mcp import ClientSession
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcpgateway.utils.streamable_http_compat import streamablehttp_client
 from pydantic import ValidationError
 from sqlalchemy import and_, delete, desc, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -4373,7 +4373,6 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         async with streamablehttp_client(url=gateway_url, headers=headers, timeout=settings.health_check_timeout, httpx_client_factory=get_httpx_client_factory) as (
                             read_stream,
                             write_stream,
-                            _get_session_id,
                         ):
                             async with ClientSession(read_stream, write_stream) as session:
                                 response = await session.initialize()
@@ -6515,7 +6514,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 ),
             )
 
-        async with streamablehttp_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory) as (read_stream, write_stream, _get_session_id):
+        async with streamablehttp_client(url=server_url, headers=authentication, httpx_client_factory=get_httpx_client_factory) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 # Initialize the session
                 response = await session.initialize()

@@ -37,7 +37,7 @@ import uuid
 import httpx
 from mcp import ClientSession, types
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcpgateway.utils.streamable_http_compat import streamablehttp_client
 from mcp.types import ReadResourceRequest, ReadResourceRequestParams
 import parse
 from pydantic import ValidationError
@@ -2088,7 +2088,6 @@ class ResourceService(BaseService):
                                     async with streamablehttp_client(url=server_url, headers=authentication, timeout=settings.health_check_timeout, httpx_client_factory=_get_httpx_client_factory) as (
                                         read_stream,
                                         write_stream,
-                                        _get_session_id,
                                     ):
                                         async with ClientSession(read_stream, write_stream) as session:
                                             _ = await session.initialize()
@@ -2398,7 +2397,7 @@ class ResourceService(BaseService):
                                 headers.update(build_identity_headers(plugin_global_context.user_context, gateway))
 
                             # Use MCP SDK to connect and read resource
-                            async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream, _get_session_id):
+                            async with streamablehttp_client(url=gateway.url, headers=headers, timeout=settings.mcpgateway_direct_proxy_timeout) as (read_stream, write_stream):
                                 async with ClientSession(read_stream, write_stream) as session:
                                     await session.initialize()
                                     result = await _read_resource_with_meta(session, uri, meta_data)
@@ -2407,12 +2406,14 @@ class ResourceService(BaseService):
                                     # result.contents is a list of TextResourceContents or BlobResourceContents
                                     if result.contents:
                                         first_content = result.contents[0]
+                                        # mcp 2.x exposes snake_case attributes (`.mime_type`); v1 used camelCase.
+                                        # Read attribute via getattr so the code is resilient to either shape
+                                        # during the v1->v2 transition window.
+                                        _mime = getattr(first_content, "mime_type", None) or getattr(first_content, "mimeType", None)
                                         if hasattr(first_content, "text"):
-                                            content = TextResourceContents(uri=uri, mimeType=first_content.mimeType if hasattr(first_content, "mimeType") else "text/plain", text=first_content.text)
+                                            content = TextResourceContents(uri=uri, mime_type=_mime or "text/plain", text=first_content.text)
                                         elif hasattr(first_content, "blob"):
-                                            content = BlobResourceContents(
-                                                uri=uri, mimeType=first_content.mimeType if hasattr(first_content, "mimeType") else "application/octet-stream", blob=first_content.blob
-                                            )
+                                            content = BlobResourceContents(uri=uri, mime_type=_mime or "application/octet-stream", blob=first_content.blob)
                                         else:
                                             content = TextResourceContents(uri=uri, text="")
                                     else:

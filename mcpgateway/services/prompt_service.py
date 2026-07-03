@@ -30,7 +30,7 @@ from jinja2.exceptions import SecurityError as JinjaSecurityError
 from jinja2.sandbox import SandboxedEnvironment
 from mcp import ClientSession, types
 from mcp.client.sse import sse_client
-from mcp.client.streamable_http import streamablehttp_client
+from mcpgateway.utils.streamable_http_compat import streamablehttp_client
 from mcp.types import GetPromptRequest, GetPromptRequestParams
 import orjson
 from pydantic import ValidationError
@@ -453,7 +453,7 @@ class PromptService(BaseService):
                         await session.initialize()
                         remote_result = await _get_prompt_with_meta(session, remote_name, prompt_arguments, meta_data)
             else:
-                async with streamablehttp_client(url=gateway_url, headers=headers, timeout=settings.health_check_timeout) as (read_stream, write_stream, _get_session_id):
+                async with streamablehttp_client(url=gateway_url, headers=headers, timeout=settings.health_check_timeout) as (read_stream, write_stream):
                     async with ClientSession(read_stream, write_stream) as session:
                         await session.initialize()
                         remote_result = await _get_prompt_with_meta(session, remote_name, prompt_arguments, meta_data)
