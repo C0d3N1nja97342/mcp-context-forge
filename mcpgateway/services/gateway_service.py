@@ -5862,6 +5862,12 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         is_auth_code_gateway = gateway_oauth_config and isinstance(gateway_oauth_config, dict) and gateway_oauth_config.get("grant_type") == "authorization_code"
         if not tools and not resources and not prompts and is_auth_code_gateway:
             logger.debug("No tools/resources/prompts returned from auth_code gateway %s (user may not have authorized)", gateway_name)
+            # Manual refresh should surface the incomplete auth state instead of
+            # silently reporting success (see issue #5247). Health checks keep
+            # the existing behavior to avoid flapping gateway reachability.
+            if created_via == "manual_refresh":
+                result["success"] = False
+                result["error"] = "OAuth authorization_code flow not completed; gateway is not authorized"
             return result
 
         # For non-auth_code gateways, empty responses are legitimate and will clear stale items
