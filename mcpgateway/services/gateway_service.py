@@ -4139,7 +4139,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             True
         """
         start_time = time.monotonic()
-        concurrency_limit = min(settings.max_concurrent_health_checks, max(10, os.cpu_count() * 5))  # adaptive concurrency
+        concurrency_limit = min(settings.max_concurrent_health_checks, max(10, (os.cpu_count() or 1) * 5))  # adaptive concurrency
         semaphore = asyncio.Semaphore(concurrency_limit)
 
         async def limited_check(gateway: DbGateway):

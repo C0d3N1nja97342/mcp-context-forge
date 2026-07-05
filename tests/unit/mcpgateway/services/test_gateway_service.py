@@ -7823,6 +7823,16 @@ class TestCheckHealthOfGateways:
         assert result is True
 
     @pytest.mark.asyncio
+    async def test_handles_none_cpu_count(self, gateway_service, monkeypatch):
+        """os.cpu_count() can return None in restricted containers (cgroups,
+        some CI environments). check_health_of_gateways must not crash with
+        TypeError when computing the concurrency limit."""
+        monkeypatch.setattr("mcpgateway.services.gateway_service.create_span", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock()), __exit__=MagicMock(return_value=False))))
+        monkeypatch.setattr("mcpgateway.services.gateway_service.os.cpu_count", lambda: None)
+        result = await gateway_service.check_health_of_gateways([])
+        assert result is True
+
+    @pytest.mark.asyncio
     async def test_batch_skips_one_time_auth(self, gateway_service, monkeypatch):
         """Gateways with one_time_auth are skipped."""
         gw = MagicMock(spec=DbGateway)
