@@ -3150,6 +3150,28 @@ class TestGatewayRefresh:
             assert result["tools_added"] == 0
 
     @pytest.mark.asyncio
+    async def test_refresh_wrong_credentials_reports_failure(
+        self, gateway_service, mock_gateway_with_relations, mock_db_session
+    ):
+        """#5247: a non-auth_code gateway with wrong credentials surfaces as
+        success=False because _initialize_gateway raises (e.g. 401/auth failure)
+        and the refresh except block sets success=False. Confirms the wrong-creds
+        path already works (no fix needed there)."""
+        session = mock_db_session.__enter__()
+        session.execute.return_value = _make_execute_result(scalar=mock_gateway_with_relations)
+
+        with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            gateway_service._initialize_gateway = AsyncMock(
+                side_effect=GatewayConnectionError("401 Unauthorized")
+            )
+            result = await gateway_service._refresh_gateway_tools_resources_prompts(
+                "gw-123", gateway=mock_gateway_with_relations, created_via="manual_refresh"
+            )
+
+        assert result["success"] is False
+        assert "401" in (result["error"] or "")
+
+    @pytest.mark.asyncio
     async def test_refresh_gateway_inactive(self, gateway_service, mock_gateway_with_relations):
         """Test refresh is skipped for inactive gateway."""
         mock_gateway_with_relations.enabled = False
