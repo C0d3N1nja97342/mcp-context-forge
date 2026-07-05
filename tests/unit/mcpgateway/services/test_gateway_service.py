@@ -3172,6 +3172,43 @@ class TestGatewayRefresh:
         assert "401" in (result["error"] or "")
 
     @pytest.mark.asyncio
+    async def test_refresh_unauthorized_auth_code_manual_reports_failure(
+        self, gateway_service, mock_gateway_with_relations, mock_db_session
+    ):
+        """#5247: manual refresh of an unauthorized auth_code gateway must report
+        success=False instead of silently returning success=True with 0 tools."""
+        session = mock_db_session.__enter__()
+        session.execute.return_value = _make_execute_result(scalar=mock_gateway_with_relations)
+        mock_gateway_with_relations.oauth_config = {"grant_type": "authorization_code"}
+
+        with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], []))
+            result = await gateway_service._refresh_gateway_tools_resources_prompts(
+                "gw-123", gateway=mock_gateway_with_relations, created_via="manual_refresh"
+            )
+
+        assert result["success"] is False
+        assert result["error"] is not None
+
+    @pytest.mark.asyncio
+    async def test_refresh_unauthorized_auth_code_health_check_unchanged(
+        self, gateway_service, mock_gateway_with_relations, mock_db_session
+    ):
+        """Health-check refresh keeps existing behavior (success=True) so the fix
+        is scoped to the manual refresh endpoint only."""
+        session = mock_db_session.__enter__()
+        session.execute.return_value = _make_execute_result(scalar=mock_gateway_with_relations)
+        mock_gateway_with_relations.oauth_config = {"grant_type": "authorization_code"}
+
+        with patch("mcpgateway.services.gateway_service.fresh_db_session", return_value=mock_db_session):
+            gateway_service._initialize_gateway = AsyncMock(return_value=({}, [], [], [], []))
+            result = await gateway_service._refresh_gateway_tools_resources_prompts(
+                "gw-123", gateway=mock_gateway_with_relations, created_via="health_check"
+            )
+
+        assert result["success"] is True
+
+    @pytest.mark.asyncio
     async def test_refresh_gateway_inactive(self, gateway_service, mock_gateway_with_relations):
         """Test refresh is skipped for inactive gateway."""
         mock_gateway_with_relations.enabled = False
